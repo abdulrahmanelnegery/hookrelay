@@ -31,3 +31,23 @@ jobs:
         # ubuntu-latest ships a working Docker daemon, so the testcontainers
         # Postgres tests run here too.
         run: go test -race ./...
+
+  docs:
+    name: Diagrams render
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Render every Mermaid block in docs/ and README
+        run: |
+          echo '{"args":["--no-sandbox"]}' > /tmp/puppeteer.json
+          mkdir -p /tmp/mmd
+          for f in README.md docs/*.md; do
+            grep -q '```mermaid' "$f" || continue
+            echo "::group::$f"
+            npx -y @mermaid-js/mermaid-cli@11 -p /tmp/puppeteer.json -i "$f" -o "/tmp/mmd/$(basename "$f")"
+            echo "::endgroup::"
+          done
+          ls /tmp/mmd

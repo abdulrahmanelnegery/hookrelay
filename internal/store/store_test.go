@@ -234,6 +234,81 @@ func TestReplayUnknownIDIsNotFound(t *testing.T) {
 	}
 }
 
+// TestReleaseReturnsClaimsWithoutCountingAnAttempt covers the shutdown path: a
+// claim the worker never started goes back to pending, due now, attempts intact.
+func TestReleaseReturnsClaimsWithoutCountingAnAttempt(t *testing.T) {
+	st := pgtest.NewStore(t)
+	ctx := context.Background()
+
+	mustSub(t, st, "https://a.example/hook", []string{store.MatchAll})
+	mustSub(t, st, "https://b.example/hook", []string{store.MatchAll})
+	if _, _, err := st.CreateEventWithDeliveries(ctx, "order.created", json.RawMessage(`{}`), 5); err != nil {
+		t.Fatalf("CreateEventWithDeliveries: %v", err)
+	}
+	claims, err := st.ClaimDue(ctx, 10)
+	if err != nil || len(claims) != 2 {
+		t.Fatalf("ClaimDue = %d claims, err %v; want 2", len(claims), err)
+	}
+
+	if err := st.Release(ctx, []uuid.UUID{claims[0].DeliveryID}); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	released, err := st.GetDelivery(ctx, claims[0].DeliveryID)
+	if err != nil {
+		t.Fatalf("GetDelivery: %v", err)
+	}
+	if released.Status != store.StatusPending || released.Attempts != 0 {
+		t.Errorf("released row = %s with %d attempts, want pending with 0", released.Status, released.Attempts)
+	}
+	other, err := st.GetDelivery(ctx, claims[1].DeliveryID)
+	if err != nil {
+		t.Fatalf("GetDelivery: %v", err)
+	}
+	if other.Status != store.StatusProcessing {
+		t.Errorf("unreleased row = %s, want processing", other.Status)
+	}
+
+	again, err := st.ClaimDue(ctx, 10)
+	if err != nil || len(again) != 1 || again[0].DeliveryID != claims[0].DeliveryID {
+		t.Fatalf("re-claim after Release = %v (err %v), want only the released row", again, err)
+	}
+}
+
+// TestReleaseStaleOnlyMovesRowsOlderThanTheThreshold covers crash recovery: a
+// row stuck in processing returns to the queue once it is older than StaleAfter.
+func TestReleaseStaleOnlyMovesRowsOlderThanTheThreshold(t *testing.T) {
+	st := pgtest.NewStore(t)
+	ctx := context.Background()
+
+	mustSub(t, st, "https://a.example/hook", []string{store.MatchAll})
+	if _, _, err := st.CreateEventWithDeliveries(ctx, "order.created", json.RawMessage(`{}`), 5); err != nil {
+		t.Fatalf("CreateEventWithDeliveries: %v", err)
+	}
+	claims, err := st.ClaimDue(ctx, 10)
+	if err != nil || len(claims) != 1 {
+		t.Fatalf("ClaimDue = %d claims, err %v; want 1", len(claims), err)
+	}
+
+	n, err := st.ReleaseStale(ctx, time.Hour)
+	if err != nil || n != 0 {
+		t.Fatalf("ReleaseStale(1h) = %d, err %v; want 0 for a fresh claim", n, err)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	n, err = st.ReleaseStale(ctx, 10*time.Millisecond)
+	if err != nil || n != 1 {
+		t.Fatalf("ReleaseStale(10ms) = %d, err %v; want 1", n, err)
+	}
+	d, err := st.GetDelivery(ctx, claims[0].DeliveryID)
+	if err != nil {
+		t.Fatalf("GetDelivery: %v", err)
+	}
+	if d.Status != store.StatusPending || d.Attempts != 0 {
+		t.Errorf("reaped row = %s with %d attempts, want pending with 0", d.Status, d.Attempts)
+	}
+}
+
 func mustSub(t *testing.T, st *store.Store, url string, types []string) store.Subscription {
 	t.Helper()
 	sub, err := st.CreateSubscription(context.Background(), url, types, "supersecret")

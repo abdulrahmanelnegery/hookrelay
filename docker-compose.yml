@@ -1,4 +1,5 @@
-# One command to run the whole thing: `docker compose up --build`.
+# One command to run the whole thing: `cp .env.example .env`, set DB_PASSWORD,
+# then `docker compose up --build`. No credential lives in this file.
 # Postgres comes up first; hookrelay waits for its healthcheck, runs migrations
 # on boot, then serves the API on localhost:8080 and starts the worker pool.
 services:
@@ -6,7 +7,7 @@ services:
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: hookrelay
-      POSTGRES_PASSWORD: hookrelay
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env, see .env.example}
       POSTGRES_DB: hookrelay
     # Not published to the host: the service reaches Postgres over the compose
     # network. Uncomment to poke at the DB directly with psql.
@@ -26,7 +27,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgres://hookrelay:hookrelay@postgres:5432/hookrelay?sslmode=disable
+      DATABASE_URL: postgres://hookrelay:${DB_PASSWORD}@postgres:5432/hookrelay?sslmode=disable
       HTTP_ADDR: ":8080"
       WORKERS: "4"
       MAX_ATTEMPTS: "5"

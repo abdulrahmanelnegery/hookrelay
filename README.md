@@ -4,6 +4,14 @@ A small webhook delivery service: accept an event once, fan it out to every
 subscriber, and keep retrying each delivery until it succeeds or runs out of
 attempts.
 
+![One event, three receivers: delivered on the first try, delivered on the third, dead-lettered](docs/screenshots/timeline.png)
+
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md): components, package boundaries, data model (ER), delivery state machine, patterns, configuration
+- [Flows](docs/FLOWS.md): publish, deliver with retries, worker loop, graceful shutdown, crash recovery, retry schedule chart
+- [User stories](docs/USER_STORIES.md): seven stories with acceptance criteria, each mapped to the tests that check it
+
 ## Why this exists
 
 I built this to learn Go and Gin properly, end to end: the standard library
@@ -111,11 +119,14 @@ After the attempt:
 
 `internal/backoff` computes `base * factor^(n-1)`, clamped to a ceiling. With the
 defaults (`BACKOFF_BASE=10s`, `BACKOFF_FACTOR=4`, `BACKOFF_CAP=1h`,
-`MAX_ATTEMPTS=5`) the waits between the 5 attempts are:
+`MAX_ATTEMPTS=5`) the 4 waits between the 5 attempts are:
 
 ```
-10s, 40s, 2m40s, 10m40s, 42m40s
+10s, 40s, 2m40s, 10m40s
 ```
+
+After the fifth failure the delivery is `dead`, about 14 minutes after the first
+attempt. The startup log prints the same schedule (`retry_plan`).
 
 All four knobs are environment variables, so you can set a schedule like
 `10s, 30s, 2m, 10m, 1h` by tuning base, factor, and cap.
@@ -132,28 +143,36 @@ receiver verifies against.
 ## Running it
 
 ```
+cp .env.example .env        # set DB_PASSWORD, e.g. openssl rand -hex 16
 docker compose up --build
 ```
 
 That starts Postgres and the service. The service runs migrations on boot and
-listens on `localhost:8080`. Configuration is all environment variables with
-defaults; see `internal/config/config.go`. The only required one is
-`DATABASE_URL`, which `docker-compose.yml` sets for you.
+listens on `localhost:8080`. `.env` is git-ignored and compose refuses to start
+without `DB_PASSWORD`; no credential is committed. Configuration is all
+environment variables with defaults (table in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#configuration)); the only required
+one is `DATABASE_URL`, which `docker-compose.yml` builds for you.
 
 Run locally without Docker for the app itself:
 
 ```
-export DATABASE_URL='postgres://hookrelay:hookrelay@localhost:5432/hookrelay?sslmode=disable'
+export DATABASE_URL="postgres://hookrelay:${DB_PASSWORD}@localhost:5432/hookrelay?sslmode=disable"
 go run ./cmd/hookrelay
 ```
+
+On SIGTERM the service stops taking HTTP requests, lets every attempt already
+sent finish and record its result, and hands claims it had not started back to
+the queue. If the process dies hard instead, a reaper returns rows stuck in
+`processing` to the queue after `STALE_AFTER` (default 5m).
 
 ## Endpoints
 
 | Method | Path                        | Body                                  | Success | Notes |
 |--------|-----------------------------|---------------------------------------|---------|-------|
 | GET    | `/healthz`                  | none                                  | 200     | Pings the database. |
-| POST   | `/subscriptions`            | `{target_url, event_types[], secret}` | 201     | `target_url` must be http/https; `secret` at least 8 chars; use `"*"` in `event_types` to match everything. |
-| GET    | `/subscriptions`            | none                                  | 200     | Newest first. |
+| POST   | `/subscriptions`            | `{target_url, event_types[], secret}` | 201     | `target_url` must be http/https; `secret` at least 8 chars; use `"*"` in `event_types` to match everything. The secret is write-only: it is never returned. |
+| GET    | `/subscriptions`            | none                                  | 200     | Newest first, without secrets. |
 | POST   | `/events`                   | `{type, payload}`                     | 202     | `payload` is any JSON value. Returns the event and `deliveries_created`. |
 | GET    | `/deliveries`               | none                                  | 200     | Query: `status` (`pending`/`processing`/`delivered`/`dead`), `limit` (default 100, max 500). Each row carries `attempts`, `last_status_code`, `last_error`. |
 | POST   | `/deliveries/{id}/replay`   | none                                  | 200     | Requeues a `dead` or `delivered` delivery. 409 if it is still pending/processing, 404 if unknown. |
@@ -161,9 +180,11 @@ go run ./cmd/hookrelay
 Example:
 
 ```
+SIGNING_SECRET=$(openssl rand -hex 16)   # keep it: the receiver verifies with it
+
 curl -X POST localhost:8080/subscriptions \
   -H 'content-type: application/json' \
-  -d '{"target_url":"https://example.com/hook","event_types":["order.created"],"secret":"supersecret"}'
+  -d "{\"target_url\":\"https://example.com/hook\",\"event_types\":[\"order.created\"],\"secret\":\"$SIGNING_SECRET\"}"
 
 curl -X POST localhost:8080/events \
   -H 'content-type: application/json' \
@@ -183,13 +204,31 @@ go test ./...
   (`internal/backoff`), config parsing and defaults (`internal/config`), and the
   worker's single HTTP attempt against an `httptest` server, including the
   signature header, timeout, and non-2xx handling (`internal/worker`).
-- DB-backed tests (`internal/store`, `internal/api`) use
+- DB-backed tests (`internal/store`, `internal/api`, the worker shutdown test) use
   `testcontainers-go` to run a real Postgres in Docker. They skip automatically
   under `go test -short` or when no Docker daemon is reachable, so
   `go test ./...` still passes without Docker.
 - The outbox concurrency test starts two workers claiming the same set of
   due deliveries at once and asserts every row is handed to exactly one worker
   (the `SKIP LOCKED` guarantee).
+- The shutdown test cancels the pool while a receiver is answering the first
+  of three claimed deliveries, and asserts the first is recorded as delivered,
+  the other two are back in `pending` with no attempt counted, and nothing is
+  left in `processing`. Store tests cover `Release` and the stale reaper.
+- The `e2e` workflow builds the binary, runs it against Postgres with a short
+  retry schedule, and drives it with `tools/screenshots/run.mjs`: three real
+  receivers (healthy, failing twice, down), 18 checks on statuses, attempt
+  counts, signatures, secrets and error codes, then the screenshots below.
+
+## Screenshots
+
+Captured by the `e2e` workflow from a real run; secrets are generated per run
+and masked.
+
+| | |
+|---|---|
+| ![Three subscriptions, no secret in the responses](docs/screenshots/subscriptions.png) | ![One event fanned out to three deliveries](docs/screenshots/events.png) |
+| ![Delivered and dead-lettered rows with attempts and last error](docs/screenshots/deliveries.png) | ![Replay and the 409, 422 and 404 answers](docs/screenshots/replay.png) |
 
 ## Layout
 
@@ -199,9 +238,11 @@ internal/config/      environment configuration with defaults
 internal/signing/     HMAC-SHA256 request signing and verification
 internal/backoff/     exponential retry schedule
 internal/store/       pgx pool, goose migrations, all SQL (subscriptions, events+outbox, deliveries)
-internal/worker/      worker pool: claim, POST, sign, record result, schedule retry
+internal/worker/      worker pool: claim, POST, sign, record result, schedule retry; release on shutdown; stale reaper
 internal/api/         Gin router and handlers
 internal/pgtest/      testcontainers Postgres helper for the DB-backed tests
+docs/                 architecture, flows, user stories, screenshots
+tools/screenshots/    end-to-end check against the running binary, draws docs/screenshots
 ```
 
 ## Known limits
@@ -210,6 +251,5 @@ Deliberately out of scope for a learning project: authentication on the admin
 API, per-subscription rate limiting, a dead-letter inspection UI, payload size
 limits beyond what Postgres accepts, and horizontal scaling of the worker beyond
 one process (the `SKIP LOCKED` claim already makes multi-process safe, but it is
-not deployed or tested that way here). A `processing` row whose worker crashes
-mid-attempt stays `processing`; a reaper to reset stale ones is a natural next
-step and is not implemented.
+not deployed or tested that way here). Delivery is at least once: receivers
+should dedupe on `X-Hookrelay-Delivery`.

@@ -58,6 +58,9 @@ func TestSubscriptionCreateAndList(t *testing.T) {
 	if created["id"] == "" || created["id"] == nil {
 		t.Fatalf("created subscription has no id: %v", created)
 	}
+	if _, leaked := created["secret"]; leaked {
+		t.Errorf("POST /subscriptions echoed the signing secret: %v", created)
+	}
 
 	rec = do(t, h, http.MethodGet, "/subscriptions", nil)
 	if rec.Code != http.StatusOK {
@@ -67,6 +70,9 @@ func TestSubscriptionCreateAndList(t *testing.T) {
 	mustJSON(t, rec.Body.Bytes(), &list)
 	if len(list) != 1 {
 		t.Fatalf("subscription list len = %d, want 1", len(list))
+	}
+	if _, leaked := list[0]["secret"]; leaked {
+		t.Errorf("GET /subscriptions exposed the signing secret: %v", list[0])
 	}
 }
 
