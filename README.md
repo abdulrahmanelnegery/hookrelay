@@ -245,7 +245,7 @@ docs/                 architecture, flows, user stories, screenshots
 tools/screenshots/    end-to-end check against the running binary, draws docs/screenshots
 ```
 
-## Known limits
+## Scope and delivery guarantees
 
 Deliberately out of scope for a learning project: authentication on the admin
 API, per-subscription rate limiting, a dead-letter inspection UI, payload size
