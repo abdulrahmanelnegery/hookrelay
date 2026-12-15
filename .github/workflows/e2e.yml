@@ -1,0 +1,66 @@
+name: e2e
+
+# Builds the binary, runs it against a throwaway Postgres with a short retry
+# schedule, drives it with three real receivers, checks every outcome and draws
+# docs/screenshots/*.png from the run.
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          # Throwaway CI database: trust auth, so no password exists anywhere.
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: hookrelay
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d hookrelay"
+          --health-interval 2s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: go build -o /tmp/hookrelay ./cmd/hookrelay
+      - name: Start hookrelay with a short retry schedule
+        env:
+          DATABASE_URL: postgres://postgres@127.0.0.1:5432/hookrelay?sslmode=disable
+          BACKOFF_BASE: 1s
+          BACKOFF_FACTOR: "2"
+          MAX_ATTEMPTS: "3"
+          POLL_INTERVAL: 200ms
+          HTTP_TIMEOUT: 2s
+        run: |
+          nohup /tmp/hookrelay > /tmp/hookrelay.log 2>&1 &
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:8080/healthz && break; sleep 1; done
+      - name: Install Playwright
+        run: |
+          (cd tools/screenshots && npm install --no-save --no-package-lock playwright@1.49)
+          (cd tools/screenshots && npx playwright install --with-deps chromium)
+      - run: node tools/screenshots/run.mjs
+      - name: Service log
+        if: always()
+        run: cat /tmp/hookrelay.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: docs/screenshots/*.png
+      - name: Print the images (base64) so they can be checked from the log
+        run: |
+          for f in docs/screenshots/*.png; do
+            echo "=====BEGIN $f $(sha256sum "$f" | cut -c1-64)"
+            base64 -w 76 "$f"
+            echo "=====END $f"
+          done

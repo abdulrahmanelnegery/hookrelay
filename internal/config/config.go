@@ -42,6 +42,13 @@ type Config struct {
 
 	// ShutdownGrace bounds how long we wait for in-flight deliveries to drain.
 	ShutdownGrace time.Duration
+
+	// StaleAfter is how long a delivery may stay "processing" before the reaper
+	// assumes its worker died and puts it back in the queue. It must be longer
+	// than HTTPTimeout, or a slow but healthy attempt would be retried twice.
+	StaleAfter time.Duration
+	// ReapInterval is how often the reaper looks for stale "processing" rows.
+	ReapInterval time.Duration
 }
 
 // Load reads configuration from the environment, applying defaults. It returns an
@@ -60,6 +67,8 @@ func Load() (Config, error) {
 		HTTPTimeout:      getDuration("HTTP_TIMEOUT", 10*time.Second),
 		MaxResponseBytes: int64(getInt("MAX_RESPONSE_BYTES", 64*1024)),
 		ShutdownGrace:    getDuration("SHUTDOWN_GRACE", 25*time.Second),
+		StaleAfter:       getDuration("STALE_AFTER", 5*time.Minute),
+		ReapInterval:     getDuration("REAP_INTERVAL", time.Minute),
 	}
 
 	if cfg.DatabaseURL == "" {
@@ -70,6 +79,12 @@ func Load() (Config, error) {
 	}
 	if cfg.MaxAttempts < 1 {
 		return Config{}, fmt.Errorf("config: MAX_ATTEMPTS must be >= 1, got %d", cfg.MaxAttempts)
+	}
+	if cfg.StaleAfter <= cfg.HTTPTimeout {
+		return Config{}, fmt.Errorf("config: STALE_AFTER (%s) must be longer than HTTP_TIMEOUT (%s)", cfg.StaleAfter, cfg.HTTPTimeout)
+	}
+	if cfg.ReapInterval <= 0 {
+		return Config{}, fmt.Errorf("config: REAP_INTERVAL must be > 0, got %s", cfg.ReapInterval)
 	}
 	return cfg, nil
 }

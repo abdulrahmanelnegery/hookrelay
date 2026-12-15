@@ -32,6 +32,23 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.HTTPTimeout != 10*time.Second {
 		t.Errorf("HTTPTimeout = %s, want 10s", cfg.HTTPTimeout)
 	}
+	if cfg.StaleAfter != 5*time.Minute {
+		t.Errorf("StaleAfter = %s, want 5m", cfg.StaleAfter)
+	}
+	if cfg.ReapInterval != time.Minute {
+		t.Errorf("ReapInterval = %s, want 1m", cfg.ReapInterval)
+	}
+}
+
+func TestLoadRejectsStaleAfterNotLongerThanHTTPTimeout(t *testing.T) {
+	clearEnv(t)
+	t.Setenv("DATABASE_URL", "postgres://localhost/hookrelay")
+	t.Setenv("HTTP_TIMEOUT", "30s")
+	t.Setenv("STALE_AFTER", "30s")
+
+	if _, err := Load(); err == nil {
+		t.Fatal("Load() with STALE_AFTER == HTTP_TIMEOUT: want error, got nil")
+	}
 }
 
 func TestLoadOverrides(t *testing.T) {
@@ -111,6 +128,7 @@ func clearEnv(t *testing.T) {
 		"HTTP_ADDR", "DATABASE_URL", "WORKERS", "CLAIM_BATCH", "POLL_INTERVAL",
 		"MAX_ATTEMPTS", "BACKOFF_BASE", "BACKOFF_FACTOR", "BACKOFF_CAP",
 		"HTTP_TIMEOUT", "MAX_RESPONSE_BYTES", "SHUTDOWN_GRACE",
+		"STALE_AFTER", "REAP_INTERVAL",
 	} {
 		t.Setenv(k, "")
 	}

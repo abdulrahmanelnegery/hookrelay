@@ -128,6 +128,41 @@ func (s *Store) RecordFailure(ctx context.Context, id uuid.UUID, statusCode *int
 	return nil
 }
 
+// Release hands claimed deliveries back to the queue without counting an
+// attempt: rows still in "processing" go back to "pending", due now. The worker
+// pool calls it on shutdown for claims it never started, so they do not sit in
+// "processing" until the stale reaper finds them.
+func (s *Store) Release(ctx context.Context, ids []uuid.UUID) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE deliveries
+		SET status = 'pending', next_retry_at = now(), updated_at = now()
+		WHERE id = ANY ($1) AND status = 'processing'`, ids)
+	if err != nil {
+		return fmt.Errorf("store: release claims: %w", err)
+	}
+	return nil
+}
+
+// ReleaseStale returns to "pending" every delivery that has sat in "processing"
+// for longer than olderThan, and reports how many it moved. A row only stays in
+// "processing" that long when the process that claimed it died mid-attempt, so
+// this is the crash-recovery path. The attempt is not counted: the outcome is
+// unknown, and receivers dedupe on the delivery id header (at-least-once).
+func (s *Store) ReleaseStale(ctx context.Context, olderThan time.Duration) (int64, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE deliveries
+		SET status = 'pending', next_retry_at = now(), updated_at = now()
+		WHERE status = 'processing'
+		  AND updated_at < now() - make_interval(secs => $1)`, olderThan.Seconds())
+	if err != nil {
+		return 0, fmt.Errorf("store: release stale claims: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
 // GetDelivery returns one delivery by id, or ErrNotFound.
 func (s *Store) GetDelivery(ctx context.Context, id uuid.UUID) (Delivery, error) {
 	row := s.pool.QueryRow(ctx,

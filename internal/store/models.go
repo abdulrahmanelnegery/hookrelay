@@ -34,11 +34,14 @@ const MatchAll = "*"
 // Subscription is a registered receiver: a target URL, an event-type filter, and
 // the secret used to sign requests sent to it. An event type of "*" in
 // EventTypes matches every event.
+//
+// Secret is write-only: the caller sends it once on create and it is never
+// serialized back, so GET /subscriptions cannot leak every receiver's key.
 type Subscription struct {
 	ID         uuid.UUID `json:"id"`
 	TargetURL  string    `json:"target_url"`
 	EventTypes []string  `json:"event_types"`
-	Secret     string    `json:"secret"`
+	Secret     string    `json:"-"`
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }

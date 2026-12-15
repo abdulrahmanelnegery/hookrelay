@@ -3,6 +3,11 @@
 // its subscription target with an HMAC signature header, and records the result:
 // delivered on a 2xx, otherwise a retry scheduled by the backoff package, or
 // "dead" once the attempt budget runs out.
+//
+// Shutdown is graceful: an attempt that has started runs to completion (bounded
+// by HTTPTimeout) and its outcome is recorded; claims a worker had not started
+// yet are released back to "pending". A reaper goroutine puts rows left in
+// "processing" by a crashed process back in the queue after StaleAfter.
 package worker
 
 import (
@@ -14,6 +19,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/abdulrahman-muhammed-07/hookrelay/internal/backoff"
 	"github.com/abdulrahman-muhammed-07/hookrelay/internal/config"
@@ -48,10 +55,18 @@ func New(st *store.Store, cfg config.Config, log *slog.Logger) *Pool {
 	}
 }
 
-// Run starts cfg.Workers goroutines and blocks until ctx is cancelled, then
-// waits for the in-flight attempts to finish.
+// storeWriteTimeout bounds the bookkeeping writes made after ctx is cancelled.
+const storeWriteTimeout = 5 * time.Second
+
+// Run starts cfg.Workers goroutines plus the stale-claim reaper and blocks until
+// ctx is cancelled, then waits for the in-flight attempts to finish.
 func (p *Pool) Run(ctx context.Context) {
 	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		p.reap(ctx)
+	}()
 	for i := 0; i < p.cfg.Workers; i++ {
 		wg.Add(1)
 		go func(id int) {
@@ -88,14 +103,56 @@ func (p *Pool) loop(ctx context.Context, id int) {
 			continue
 		}
 
-		for _, c := range claims {
+		for i, c := range claims {
+			if ctx.Err() != nil {
+				p.release(log, claims[i:])
+				return
+			}
 			p.process(ctx, log, c)
 		}
 	}
 }
 
-// process runs one attempt and writes the outcome back to the store.
-func (p *Pool) process(ctx context.Context, log *slog.Logger, c store.Claim) {
+// release hands unstarted claims back to the queue. ctx is already cancelled
+// here, so the write gets its own short deadline.
+func (p *Pool) release(log *slog.Logger, claims []store.Claim) {
+	ids := make([]uuid.UUID, len(claims))
+	for i, c := range claims {
+		ids[i] = c.DeliveryID
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), storeWriteTimeout)
+	defer cancel()
+	if err := p.store.Release(ctx, ids); err != nil {
+		log.Error("release claims failed", "count", len(ids), "err", err)
+		return
+	}
+	log.Info("released unstarted claims", "count", len(ids))
+}
+
+// reap puts deliveries stuck in "processing" back in the queue every
+// ReapInterval, until ctx ends.
+func (p *Pool) reap(ctx context.Context) {
+	for sleep(ctx, p.cfg.ReapInterval) {
+		n, err := p.store.ReleaseStale(ctx, p.cfg.StaleAfter)
+		if err != nil {
+			if ctx.Err() == nil {
+				p.log.Error("reap stale claims failed", "err", err)
+			}
+			continue
+		}
+		if n > 0 {
+			p.log.Warn("released stale claims", "count", n, "stale_after", p.cfg.StaleAfter.String())
+		}
+	}
+}
+
+// process runs one attempt and writes the outcome back to the store. Once an
+// attempt has started it is not cut short by shutdown: the request is bounded
+// by HTTPTimeout and the outcome is recorded, so the row never stays in
+// "processing" and a shutdown does not burn an attempt with "context canceled".
+func (p *Pool) process(parent context.Context, log *slog.Logger, c store.Claim) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), p.cfg.HTTPTimeout+storeWriteTimeout)
+	defer cancel()
 	code, err := deliver(ctx, p.client, c, p.cfg.HTTPTimeout, p.cfg.MaxResponseBytes)
 	if err == nil {
 		if mErr := p.store.MarkDelivered(ctx, c.DeliveryID, code); mErr != nil {
