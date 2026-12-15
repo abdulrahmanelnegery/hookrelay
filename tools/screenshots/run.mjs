@@ -161,6 +161,7 @@ for (const [key, title] of [
   await tab.setContent(cards(title, steps.filter((s) => s.group === key)));
   await tab.screenshot({ path: `${out}/${key}.png`, fullPage: true });
 }
+await tab.setViewportSize({ width: 1160, height: 400 }); // the chart is short; avoid a tall empty page
 await tab.setContent(timeline());
 await tab.screenshot({ path: `${out}/timeline.png`, fullPage: true });
 await browser.close();
